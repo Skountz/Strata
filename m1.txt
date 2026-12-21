@@ -1,0 +1,37 @@
+quant/sk: token-lane GEMM kernels and an AVX-512 tier without VNNI
+
+Prefill of S2_K..S6_K experts on the CPU (gemm_sk_q8_1 and
+gemm_paired2_sk_q8_1) was limited by a horizontal reduction and scalar
+float math per 64-element group per token (~10% of the AVX2 peak on a
+Xeon Gold 6138, Skylake-SP: AVX-512 F/BW/VL/DQ but no VNNI).
+
+* New token-lane kernel: each weight dword is broadcast against 8 (ymm)
+  or 16 (zmm) tokens, one token per lane. No horizontal reductions; the
+  per-group float steps run on 8/16 tokens per instruction, in the same
+  order as the scalar loop, no FMA, so results stay bit-identical to the
+  base tier. Activations are re-packed once per call, 4 weight rows share
+  each activation load, the next row block is prefetched, tiles hold up
+  to 32 tokens, paired2 super-blocks that straddle the two rows are
+  handled. S2/S3/S4 weights stay as bit planes so unpacking is cheaper.
+* int16 saturation of vpmaddubsw is excluded per code: a lane is at most
+  2*qmax*128 and CH lanes are summed before widening: S2 16 lanes=12288,
+  S3 16=28672, S4 8=30720, S5 4=31744, S6 2=32256, all <= 32767.
+* New tier "avx512nov" (sk_codecs_avx512nov.cpp, compiled with AVX-512
+  F/BW/VL/DQ and without -mavx512vnni), dispatched as "avx512-bw" on
+  CPUs that have AVX-512 but no VNNI, in sk_dispatch.cpp and
+  nemochonk/nc_sk_dispatch.cpp (GCC/Clang only; MSVC keeps AVX2).
+  STRATA_FORCE_ISA=avx2 opts out. CMake lists and the SYCL script add
+  the new translation unit.
+* Untouched: m=1 dot/gemv, the VNNI tier, S1_x and S8_K.
+
+Tests: sk_tier_test passes for the avx2 and avx512nov tiers (also under
+ASan+UBSan) with new cases: extreme int16 ranges for all codes,
+straddling paired2 super-blocks, odd row counts, m up to 97;
+mutation-checked (a longer int16 chunk for S5/S6 makes them fail).
+sk_tier_bench gained an avx512nov column.
+
+Measured single thread, ms per call, S3_K gate/up 2304x2304, m=16:
+5.25 (before) -> 1.58 (avx2) -> 0.86 (avx512-bw); down: 2.87 -> 0.80 ->
+0.44. With 32 concurrent processes 2.41 (avx2) vs 1.55 (avx512-bw), so
+the AVX-512 clock drop does not eat the gain. Not verified: the VNNI
+tier (no VNNI hardware here), MSVC builds, SYCL build.

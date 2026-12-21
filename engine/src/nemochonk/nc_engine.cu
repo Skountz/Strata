@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_strata.hpp"
+#include "nc_sk_prefill.cuh"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -463,6 +464,11 @@ struct GpuCtx {
     // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
     static constexpr int COLD_STAGE_BUFS = 2;
     int             cold_stage_slots = 0;
+    // GPU prefill of host-resident S3_K/S2_K experts (nc_sk_prefill.cu): activation + intermediate Q8_1_G64 scratch
+    NcSkQ8Block*    d_sk_lat_q8 = nullptr;
+    NcSkQ8Block*    d_sk_inter_q8 = nullptr;
+    int             sk_task_cap = 0;
+    bool            sk_cold_ok = false;
     int             cold_stage_cur = 0;
     int             cold_stage_min_t = 512;
     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
@@ -3601,6 +3607,7 @@ struct NcEngine::Impl {
         bool strata_use_tc_p = false;
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<std::pair<int, std::vector<ExpertHit>>> cold_pcie;
+        std::vector<std::pair<int, std::vector<ExpertHit>>> cold_pcie_sk;   // S3_K / S2_K experts streamed to the GPU
         std::vector<int> promote_candidates;
         uint64_t pre_chunk_lru = 0;
     };
@@ -3750,6 +3757,7 @@ struct NcEngine::Impl {
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
+        plan.cold_pcie_sk.clear();
         plan.promote_candidates.clear();
         plan.pre_chunk_lru = m.lru_clock;
         plan.n_gpu_tasks = 0;
@@ -4273,8 +4281,10 @@ struct NcEngine::Impl {
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
                 (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(m.is_kquant)) &&
-                (m.host_arena != nullptr) && !m.slices.empty() &&
-                (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+                (m.host_arena != nullptr) && !m.slices.empty();
+            const bool use_pcie_cold_sk =
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && g.sk_cold_ok &&
+                (m.host_arena != nullptr) && !m.slices.empty() && !m.is_kquant && !m.is_strata_mixed;
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -4322,7 +4332,9 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    if (use_pcie_cold_sk && (m.slices[(size_t)e].fmt == ExpertFmt::S3_K || m.slices[(size_t)e].fmt == ExpertFmt::S2_K)) {
+                        plan.cold_pcie_sk.push_back({e, std::move(cb)});
+                    } else if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
                         // K-quant AVX-512 rows decode each weight tile once for the whole token batch, so batch up to
@@ -4385,6 +4397,38 @@ struct NcEngine::Impl {
                     }
                 }
                 plan.cold_pcie.resize(n_gpu);
+            }
+            if (use_pcie_cold_sk && frac_sel < 0.9999 && !plan.cold_pcie_sk.empty()) {
+                // same split for the S_K experts: the GPU takes the experts with the most tokens, the CPU pool the rest
+                size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie_sk.size() + 0.5);
+                if (frac_sel > 0.0 && n_gpu == 0) n_gpu = 1;
+                std::stable_sort(plan.cold_pcie_sk.begin(), plan.cold_pcie_sk.end(),
+                                 [](const std::pair<int, std::vector<ExpertHit>>& a,
+                                    const std::pair<int, std::vector<ExpertHit>>& b) {
+                                     return a.second.size() > b.second.size();
+                                 });
+                for (size_t i = n_gpu; i < plan.cold_pcie_sk.size(); ++i) {
+                    const int e = plan.cold_pcie_sk[i].first;
+                    const auto& cbl = plan.cold_pcie_sk[i].second;
+                    for (size_t j = 0; j < cbl.size(); j += 8u) {
+                        int c = (int)std::min<size_t>(8u, cbl.size() - j);
+                        CpuExpertGroup cg;
+                        cg.fmt       = m.slices[(size_t)e].fmt;
+                        cg.w1_qtype  = m.w1_qtype;
+                        cg.w2_qtype  = m.w2_qtype;
+                        cg.w1_packed = m.host_w1_p(e);
+                        cg.w1_scale  = m.host_w1_s(e);
+                        cg.w2_packed = m.host_w2_p(e);
+                        cg.w2_scale  = m.host_w2_s(e);
+                        cg.count     = c;
+                        for (int k2 = 0; k2 < c; ++k2) {
+                            cg.token_idx[k2] = cbl[j + k2].tok;
+                            cg.weight[k2]    = cbl[j + k2].wt;
+                        }
+                        plan.cpu_groups.push_back(cg);
+                    }
+                }
+                plan.cold_pcie_sk.resize(n_gpu);
             }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
@@ -4880,6 +4924,78 @@ struct NcEngine::Impl {
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
+            }
+        }
+
+        // Cold S3_K / S2_K experts: stream the raw super-blocks (w1 then w2, contiguous in the host arena) over PCIe into
+        // the ping-pong staging and run the grouped dp4a kernels (nc_sk_prefill.cu).  CPU groups run at the same time.
+        if (!plan.cold_pcie_sk.empty() && g.sk_cold_ok) {
+            static_assert(sizeof(NcSkGroup) <= sizeof(GpuExpertGroup), "NcSkGroup must fit in the cold group buffer");
+            const size_t stage_cap = (size_t)g.cold_stage_slots * max_eb_total;
+            const int n_total = (int)plan.cold_pcie_sk.size();
+            auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63); };
+            static const bool sk_trace = (std::getenv("STRATA_NC_SK_TRACE") != nullptr);
+            cudaEvent_t tr0 = nullptr, tr1 = nullptr;
+            size_t tr_bytes = 0; int tr_batches = 0;
+            if (sk_trace) { cudaEventCreate(&tr0); cudaEventCreate(&tr1); cudaEventRecord(tr0, g.stream); }
+            nc_sk_lat_quant_gpu(g.d_latent_in_f32, g.d_sk_lat_q8, T, L, g.stream);
+            int idx = 0;
+            while (idx < n_total) {
+                const int buf = g.cold_stage_cur;
+                g.cold_stage_cur ^= 1;
+                cudaEventSynchronize(g.ev_cold_compute[buf]);
+                int c_grps = 0, c_toks = 0;
+                size_t stage_used = 0;
+                uint8_t* h_stage_base = g.h_cold_stage[buf];
+                uint8_t* d_stage_base = g.d_cold_stage[buf];
+                auto* h_sg = reinterpret_cast<NcSkGroup*>(g.h_cold_groups[buf]);
+                auto* d_sg = reinterpret_cast<NcSkGroup*>(g.d_cold_groups[buf]);
+                while (idx < n_total) {
+                    const int e = plan.cold_pcie_sk[(size_t)idx].first;
+                    const auto& sl = m.slices[(size_t)e];
+                    const auto& toks = plan.cold_pcie_sk[(size_t)idx].second;
+                    const size_t nb = sl.nbytes, nb_a = align64(nb);
+                    if (stage_used > 0 && (stage_used + nb_a > stage_cap || c_toks + (int)toks.size() > g.sk_task_cap)) break;
+                    const uint8_t* h_src = m.host_arena.get() + sl.w1_off;
+                    if (m.host_arena_pinned) {
+                        cudaMemcpyAsync(d_stage_base + stage_used, h_src, nb, cudaMemcpyHostToDevice, g.copy_stream);
+                    } else {
+                        std::memcpy(h_stage_base + stage_used, h_src, nb);
+                    }
+                    const uint8_t* d_base = d_stage_base + stage_used;
+                    const size_t w1b = sl.w2_off - sl.w1_off;
+                    const int bits = (sl.fmt == ExpertFmt::S3_K) ? 3 : 2;
+                    for (size_t ti = 0; ti < toks.size(); ti += NC_SK_MAX_GROUP) {
+                        const int c = (int)std::min<size_t>(NC_SK_MAX_GROUP, toks.size() - ti);
+                        h_sg[c_grps++] = NcSkGroup{d_base, d_base + w1b, c_toks, c, bits, 0};
+                        for (int j = 0; j < c; ++j) {
+                            g.h_cold_tok[buf][c_toks + j] = toks[ti + j].tok;
+                            g.h_cold_wt[buf][c_toks + j]  = toks[ti + j].wt;
+                        }
+                        c_toks += c;
+                    }
+                    stage_used += nb_a;
+                    ++idx;
+                }
+                if (!m.host_arena_pinned) {
+                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], stage_used, cudaMemcpyHostToDevice, g.copy_stream);
+                }
+                cudaMemcpyAsync(d_sg, h_sg, (size_t)c_grps * sizeof(NcSkGroup), cudaMemcpyHostToDevice, g.copy_stream);
+                cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t), cudaMemcpyHostToDevice, g.copy_stream);
+                cudaMemcpyAsync(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float), cudaMemcpyHostToDevice, g.copy_stream);
+                cudaEventRecord(g.ev_cold_copy[buf], g.copy_stream);
+                cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
+                nc_sk_experts_grouped_gpu(d_sg, c_grps, c_toks, g.d_cold_tok[buf], g.d_cold_wt[buf],
+                                          g.d_sk_lat_q8, g.d_sk_inter_q8, g.d_latent_accum, L, I, cfg.clamp_scale, g.stream);
+                cudaEventRecord(g.ev_cold_compute[buf], g.stream);
+                tr_bytes += stage_used; ++tr_batches;
+            }
+            if (sk_trace) {
+                cudaEventRecord(tr1, g.stream); cudaEventSynchronize(tr1);
+                float ms = 0.f; cudaEventElapsedTime(&ms, tr0, tr1);
+                std::fprintf(stderr, "[sktrace] gpu %d T=%d experts=%d batches=%d %.1f MB in %.1f ms = %.2f GB/s\n", g.dev_id, T, n_total, tr_batches,
+                             (double)tr_bytes / 1e6, ms, (double)tr_bytes / 1e6 / ms);
+                cudaEventDestroy(tr0); cudaEventDestroy(tr1);
             }
         }
 
@@ -6238,6 +6354,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
                 g.cold_stage_min_t = cold_min_t;
+                const char* sk_env = std::getenv("STRATA_NC_SK_GPU");   // 0 = keep S_K experts on the CPU (A/B baseline)
+                const int Lc = cfg_.expert_latent_dim, Ic = cfg_.expert_hidden_dim;
+                if ((!sk_env || std::atoi(sk_env) != 0) && (Lc % 512) == 0 && (Ic % 512) == 0 && cfg_.num_experts > 0) {
+                    g.sk_task_cap = (int)std::max<size_t>(4096u, (size_t)Tmax);
+                    std::string serr;
+                    g.d_sk_lat_q8   = reinterpret_cast<NcSkQ8Block*>(g.dev_alloc<uint8_t>((size_t)Tmax * (size_t)(Lc / 64) * sizeof(NcSkQ8Block), serr));
+                    g.d_sk_inter_q8 = reinterpret_cast<NcSkQ8Block*>(g.dev_alloc<uint8_t>((size_t)g.sk_task_cap * (size_t)(Ic / 64) * sizeof(NcSkQ8Block), serr));
+                    g.sk_cold_ok = (g.d_sk_lat_q8 != nullptr && g.d_sk_inter_q8 != nullptr);
+                    std::fprintf(stderr, "[nc]   GPU %d S3_K/S2_K cold-expert GPU prefill %s (stage %zu MiB x2, task cap %d)\n", g.dev_id,
+                                 g.sk_cold_ok ? "READY" : "scratch alloc failed",
+                                 (size_t)cslots * impl_->max_eb_total >> 20, g.sk_task_cap);
+                }
             } else {
                 std::fprintf(stderr, "[nc]   GPU %d cold-expert staging disabled (alloc failed)\n", g.dev_id);
             }
