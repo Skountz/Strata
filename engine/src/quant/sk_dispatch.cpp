@@ -1,7 +1,8 @@
 // src/quant/sk_dispatch.cpp - the public strata::quant::sk codecs on x86, forwarding to the ISA tier the running CPU can execute
 // (sk_codecs.cpp compiled as base / avx2 / avx512, see sk_tiers.hpp).  Built with the baseline flags: it runs on every CPU, so it holds no wide SIMD.
 // The tier is chosen once from strata::quant::caps() (which STRATA_FORCE_ISA=avx2|avx|sse caps for tests and older-CPU runs):
-//   AVX-512 F/DQ/BW/VL + VNNI -> avx512,  AVX2 + FMA + F16C -> avx2,  else base (plain C++).
+//   AVX-512 F/DQ/BW/VL + VNNI -> avx512,  AVX-512 F/DQ/BW/VL without VNNI -> avx512nov (the AVX2 tier + a 16-token zmm GEMM kernel),
+//   AVX2 + FMA + F16C -> avx2,  else base (plain C++).
 #include "sk_tiers.hpp"
 #include "strata/quant/isa.hpp"
 
@@ -36,6 +37,7 @@ const Table& table() noexcept {
     static const Table t = []() {
         const auto& c = strata::quant::caps();
         if (c.avx512 && c.avx512_vnni) return STRATA_SK_TABLE(avx512, "avx512-vnni");
+        if (c.avx512 && c.avx2) return STRATA_SK_TABLE(avx512nov, "avx512-bw");
         if (c.avx2) return STRATA_SK_TABLE(avx2, "avx2");
         return STRATA_SK_TABLE(base, "scalar");
     }();

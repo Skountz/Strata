@@ -81,7 +81,7 @@ void gemm_sk_q8_1(
     size_t ncols,
     size_t m) noexcept;
 
-// Runtime ISA name ("avx512-vnni", "avx2", "neon-dotprod", or "scalar")
+// Runtime ISA name ("avx512-vnni", "avx512-bw", "avx2", "neon-dotprod", or "scalar")
 const char* active_sk_isa() noexcept;
 
 // --- .strata v1.1 Lossless Native Codecs (SF4=NVFP4 & MX8=MXFP8) & Paired 2-Row Down (SB_0..SB_8) ---

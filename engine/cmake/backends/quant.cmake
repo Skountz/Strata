@@ -30,7 +30,8 @@ macro(strata_quant_layer)
     # a CPU without AVX2 never executes an AVX2 instruction of them, and a -march=native host cannot leak wide code into the base tier.  The tier files are
     # -ffp-contract=off: the float steps are the base tier's in the base tier's order and the integer sums are exact, so the S_K dots are bit-identical per tier.
     target_sources(strata_quant PRIVATE ${_sq}/src/quant/sk_dispatch.cpp ${_sq}/src/quant/sk_codecs_base.cpp
-                                       ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp)
+                                       ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp
+                                        ${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -39,11 +40,18 @@ macro(strata_quant_layer)
       else()
         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-ffp-contract=off")
+      else()
+        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      endif()
     else()
       set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
                                   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES
+                                  COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mprefer-vector-width=256;-ffp-contract=off")
     endif()
     if(MSVC)
       # MSVC contracts neither ggml-cpu's C nor these files' intrinsics (measured: 0 differences from its own ggml in all three flavours); the Windows bits

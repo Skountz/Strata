@@ -14,9 +14,9 @@
 #define STRATA_SK_NS_CLOSE }
 #endif
 
-// Runtime-tiered x86 build (STRATA_SK_X86_TIERS, set by the CMake of the engines): this file is compiled three times, through the wrappers
-// sk_codecs_base.cpp / x86/sk_codecs_avx2.cpp / x86/sk_codecs_avx512.cpp, each with its own instruction-set flags and its own namespace
-// (strata::quant::sk::base / ::avx2 / ::avx512), and sk_dispatch.cpp picks one from strata::quant::caps() at run time.  So a CPU without AVX2
+// Runtime-tiered x86 build (STRATA_SK_X86_TIERS, set by the CMake of the engines): this file is compiled four times, through the wrappers
+// sk_codecs_base.cpp / x86/sk_codecs_avx2.cpp / x86/sk_codecs_avx512.cpp / x86/sk_codecs_avx512nov.cpp (AVX-512 F/BW without VNNI), each with its own
+// instruction-set flags and its own namespace (strata::quant::sk::base / ::avx2 / ::avx512 / ::avx512nov), and sk_dispatch.cpp picks one from strata::quant::caps() at run time.  So a CPU without AVX2
 // never executes an AVX2 instruction of this file (the SIGILL class of #6618), and no -march=native build host leaks wider code into the base
 // tier (STRATA_SK_TIER_BASE forces plain C++).  The tier files are built with -ffp-contract=off: the float steps are the base tier's
 // operations in the base tier's order, and the integer sums are exact in every tier, so the S_K dot products are BIT-identical across tiers.
@@ -26,6 +26,11 @@
 #elif defined(STRATA_SK_TIER_AVX512)
 #include <immintrin.h>
 #define STRATA_SK_AVX512_VNNI 1
+#elif defined(STRATA_SK_TIER_AVX512NOV)
+// AVX-512 F/BW/VL/DQ WITHOUT VNNI (Skylake-SP / Cascade Lake-less CPUs): the AVX2 tier plus the 16-token zmm token-lane kernel
+#include <immintrin.h>
+#define STRATA_SK_AVX2 1
+#define STRATA_SK_AVX512BW 1
 #elif defined(STRATA_SK_TIER_AVX2)
 #include <immintrin.h>
 #define STRATA_SK_AVX2 1
@@ -575,6 +580,414 @@ void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexc
     }
 }
 
+
+#if defined(STRATA_SK_AVX2)
+// One super-block (4 sub-groups of 64) x one token for the S2_K..S6_K path.  The four integer dots share ONE reduction (a hadd tree) instead of
+// four separate horizontal sums; the per-group float steps are exactly the scalar loop's operations in its order (no FMA: this file is built
+// -ffp-contract=off), so the result is bit-identical to the scalar loop.  The integer sums are exact in any order.
+inline __m128 sk_eff4_avx2(float D, const uint8_t* u) noexcept {
+    uint32_t u4;
+    std::memcpy(&u4, u, 4);
+    const __m128 uf = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(u4))));
+    return _mm_mul_ps(_mm_set1_ps(D), _mm_div_ps(uf, _mm_set1_ps(255.0f)));
+}
+
+inline void sk_sb_terms_avx2(const uint8_t* q, const BlockQ8_1_G64* const xp[4], __m128 effv, float half, float tt[4]) noexcept {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i sg[4];
+    for (int g = 0; g < 4; ++g) {
+        const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + g * SUB_G));
+        const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + g * SUB_G + 32));
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp[g]->qs));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp[g]->qs + 32));
+        sg[g] = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones),
+                                 _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones));
+    }
+    const __m256i t = _mm256_hadd_epi32(_mm256_hadd_epi32(sg[0], sg[1]), _mm256_hadd_epi32(sg[2], sg[3]));
+    const __m128i isum = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+    const __m128 d = _mm_setr_ps(xp[0]->d, xp[1]->d, xp[2]->d, xp[3]->d);
+    const __m128 xs4 = _mm_setr_ps(xp[0]->s, xp[1]->s, xp[2]->s, xp[3]->s);
+    _mm_storeu_ps(tt, _mm_mul_ps(effv, _mm_sub_ps(_mm_mul_ps(d, _mm_cvtepi32_ps(isum)), _mm_mul_ps(_mm_set1_ps(half), xs4))));
+}
+
+inline float sk_sb_u8_avx2(const uint8_t* q, const BlockQ8_1_G64* xb, __m128 effv, float half, float acc) noexcept {
+    const BlockQ8_1_G64* const xp[4] = {xb, xb + 1, xb + 2, xb + 3};
+    float tt[4];
+    sk_sb_terms_avx2(q, xp, effv, half, tt);
+    acc += tt[0];
+    acc += tt[1];
+    acc += tt[2];
+    acc += tt[3];
+    return acc;
+}
+#endif
+
+#if defined(STRATA_SK_AVX2)
+// ---- Token-lane ("outer-product") kernel for S2_K..S6_K ---------------------------------------------------------------------------------------
+// The activations of a tile of up to 16 tokens are re-packed ONCE per call into blocks of W tokens (W = 8 with ymm, 16 with zmm): for every 4
+// consecutive K values (one dword) the W tokens' 4 bytes sit side by side (one vector), and the Q8_1 scales d / sums s of the W tokens sit side by
+// side as floats.  A weight dword is then broadcast (vpbroadcastd) and VPMADDUBSW'd against that vector: each 32-bit lane is one TOKEN, so there is
+// no horizontal reduction at all, and the per-group float steps (cvt, d*isum - half*s, *eff, += in group order) run on W tokens per instruction with
+// exactly the scalar loop's operations per token (no FMA: the tier files are -ffp-contract=off), i.e. bit-identical to the base tier.  R weight
+// rows share every x load, NB token blocks share every weight broadcast.
+//
+// Why the int16 additions cannot saturate: a VPMADDUBSW lane holds a pair w0*x0 + w1*x1 with w in [0, qmax] (u8 code) and |x| <= 128 (an int8),
+// so |lane| <= 2*qmax*128; CH such lanes are added in int16 (VPADDW wraps, but this bound keeps every partial sum exact) before one VPMADDWD(.,1)
+// widens to int32:
+//   S2_K qmax  3: CH=16 -> 16*2*3*128  = 12288;  S3_K qmax  7: CH=16 -> 16*2*7*128  = 28672;  S4_K qmax 15: CH=8 -> 8*2*15*128  = 30720;
+//   S5_K qmax 31: CH=4  -> 4*2*31*128  = 31744;  S6_K qmax 63: CH=2 -> 2*2*63*128  = 32256     (all <= 32767; every partial sum is bounded by the
+// same products).  A group has 16 dwords and CH divides 16; the chunks are widened and added in int32 (exact).  sk_tier_test checks the worst
+// cases (all codes at qmax against +127 / -127 / -128 activations) bit for bit against the scalar tier.
+struct SkV256 {
+    using I = __m256i;
+    using F = __m256;
+    static constexpr int W = 8;
+    static I set1_i32(int32_t v) noexcept { return _mm256_set1_epi32(v); }
+    static I load_i(const void* p) noexcept { return _mm256_load_si256(reinterpret_cast<const __m256i*>(p)); }
+    static I maddubs(I w, I x) noexcept { return _mm256_maddubs_epi16(w, x); }
+    static I add16(I a, I b) noexcept { return _mm256_add_epi16(a, b); }
+    static I widen(I a) noexcept { return _mm256_madd_epi16(a, _mm256_set1_epi16(1)); }
+    static I add32(I a, I b) noexcept { return _mm256_add_epi32(a, b); }
+    static F cvt(I a) noexcept { return _mm256_cvtepi32_ps(a); }
+    static F loadf(const float* p) noexcept { return _mm256_load_ps(p); }
+    static F zerof() noexcept { return _mm256_setzero_ps(); }
+    static F set1f(float v) noexcept { return _mm256_set1_ps(v); }
+    static F mul(F a, F b) noexcept { return _mm256_mul_ps(a, b); }
+    static F sub(F a, F b) noexcept { return _mm256_sub_ps(a, b); }
+    static F add(F a, F b) noexcept { return _mm256_add_ps(a, b); }
+    static void storef(float* p, F a) noexcept { _mm256_store_ps(p, a); }
+};
+#if defined(STRATA_SK_AVX512BW)
+// AVX-512 F/BW without VNNI: the same operations on 16 tokens per instruction (VPMADDUBSW / VPMADDWD / VPADDW are AVX512BW, the rest AVX512F).
+struct SkV512 {
+    using I = __m512i;
+    using F = __m512;
+    static constexpr int W = 16;
+    static I set1_i32(int32_t v) noexcept { return _mm512_set1_epi32(v); }
+    static I load_i(const void* p) noexcept { return _mm512_load_si512(p); }
+    static I maddubs(I w, I x) noexcept { return _mm512_maddubs_epi16(w, x); }
+    static I add16(I a, I b) noexcept { return _mm512_add_epi16(a, b); }
+    static I widen(I a) noexcept { return _mm512_madd_epi16(a, _mm512_set1_epi16(1)); }
+    static I add32(I a, I b) noexcept { return _mm512_add_epi32(a, b); }
+    static F cvt(I a) noexcept { return _mm512_cvtepi32_ps(a); }
+    static F loadf(const float* p) noexcept { return _mm512_load_ps(p); }
+    static F zerof() noexcept { return _mm512_setzero_ps(); }
+    static F set1f(float v) noexcept { return _mm512_set1_ps(v); }
+    static F mul(F a, F b) noexcept { return _mm512_mul_ps(a, b); }
+    static F sub(F a, F b) noexcept { return _mm512_sub_ps(a, b); }
+    static F add(F a, F b) noexcept { return _mm512_add_ps(a, b); }
+    static void storef(float* p, F a) noexcept { _mm512_store_ps(p, a); }
+};
+#endif
+
+// Weight layouts of the token-lane kernel.  The dot product does not care in which ORDER the 256 K values of a super-block are held, as long as the
+// weight dword and the activation dword broadcast against it cover the same K values: so the unpackers do not interleave back to natural order but
+// stop at "planes" (the fields of a packed byte stay in separate vectors), and the activation re-pack (sk_pack_tokens, once per call) applies the same
+// permutation.  Layout 0 = natural order (q[e]).  Layout 1 (S2_K, S3_K): plane k (0..3) holds the elements e = 4i + k at byte i of q + 64k, so the dword
+// kd = 4k + j of group g is q + 64k + 16g + 4j and holds e = 64g + 16j + 4b + k (b = byte in the dword).  Layout 2 (S4_K): plane k (0..1) holds
+// e = 2B + k at byte B of q + 128k, so the dword kd = 8k + j of group g is q + 128k + 32g + 4j and holds e = 64g + 8j + 2b + k.
+template <int LAY>
+inline size_t sk_q_dword_off(int g, int kd) noexcept {
+    if constexpr (LAY == 1) return static_cast<size_t>(kd >> 2) * 64 + g * 16 + (kd & 3) * 4;
+    else if constexpr (LAY == 2) return static_cast<size_t>(kd >> 3) * 128 + g * 32 + (kd & 7) * 4;
+    else return static_cast<size_t>(g) * 64 + kd * 4;
+}
+template <int LAY>
+inline int sk_x_byte_idx(int kd, int b) noexcept {   // position within the 64-element group of byte b of activation dword kd
+    if constexpr (LAY == 1) return 16 * (kd & 3) + 4 * b + (kd >> 2);
+    else if constexpr (LAY == 2) return 8 * (kd & 7) + 2 * b + (kd >> 3);
+    else return 4 * kd + b;
+}
+
+#if defined(STRATA_SK_AVX512BW)
+// 2-bit planes (S2_K; S3_K adds the flag bit 4 of element 8B + j from bit j of byte B of the 32 flag bytes), as zmm: VPTESTMB gives the byte mask directly.
+template <bool HI>
+inline void sk_unpack_planes_a(const uint8_t* pl, uint8_t* q) noexcept {
+    const __m512i v = _mm512_loadu_si512(pl);
+    const __m512i m3 = _mm512_set1_epi8(3);
+    __m512i p0 = _mm512_and_si512(v, m3);
+    __m512i p1 = _mm512_and_si512(_mm512_srli_epi16(v, 2), m3);
+    __m512i p2 = _mm512_and_si512(_mm512_srli_epi16(v, 4), m3);
+    __m512i p3 = _mm512_and_si512(_mm512_srli_epi16(v, 6), m3);
+    if constexpr (HI) {
+        const __m512i h = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + 64)));
+        const __m512i dup = _mm512_or_si512(h, _mm512_slli_epi16(h, 8));   // lane i = flag byte i >> 1
+        const __m512i four = _mm512_set1_epi8(4);
+        p0 = _mm512_mask_add_epi8(p0, _mm512_test_epi8_mask(dup, _mm512_set1_epi16(static_cast<short>((16 << 8) | 1))), p0, four);
+        p1 = _mm512_mask_add_epi8(p1, _mm512_test_epi8_mask(dup, _mm512_set1_epi16(static_cast<short>((32 << 8) | 2))), p1, four);
+        p2 = _mm512_mask_add_epi8(p2, _mm512_test_epi8_mask(dup, _mm512_set1_epi16(static_cast<short>((64 << 8) | 4))), p2, four);
+        p3 = _mm512_mask_add_epi8(p3, _mm512_test_epi8_mask(dup, _mm512_set1_epi16(static_cast<short>((128 << 8) | 8))), p3, four);
+    }
+    _mm512_store_si512(q, p0);
+    _mm512_store_si512(q + 64, p1);
+    _mm512_store_si512(q + 128, p2);
+    _mm512_store_si512(q + 192, p3);
+}
+inline void sk_unpack_planes_b(const uint8_t* pl, uint8_t* q) noexcept {   // S4_K: low / high nibble planes of the 128 bytes
+    const __m512i m0f = _mm512_set1_epi8(0x0F);
+    for (int c = 0; c < 2; ++c) {
+        const __m512i v = _mm512_loadu_si512(pl + c * 64);
+        _mm512_store_si512(q + c * 64, _mm512_and_si512(v, m0f));
+        _mm512_store_si512(q + 128 + c * 64, _mm512_and_si512(_mm512_srli_epi16(v, 4), m0f));
+    }
+}
+#else
+template <bool HI>
+inline void sk_unpack_planes_a(const uint8_t* pl, uint8_t* q) noexcept {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    for (int h = 0; h < 2; ++h) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + 32 * h));
+        __m256i p0 = _mm256_and_si256(v, m3);
+        __m256i p1 = _mm256_and_si256(_mm256_srli_epi16(v, 2), m3);
+        __m256i p2 = _mm256_and_si256(_mm256_srli_epi16(v, 4), m3);
+        __m256i p3 = _mm256_and_si256(_mm256_srli_epi16(v, 6), m3);
+        if constexpr (HI) {
+            const __m128i h16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 64 + 16 * h));
+            const __m256i dup = _mm256_set_m128i(_mm_unpackhi_epi8(h16, h16), _mm_unpacklo_epi8(h16, h16));   // lane i = flag byte (32h + i) >> 1
+            const __m256i four = _mm256_set1_epi8(4);
+            const __m256i k0 = _mm256_set1_epi16(static_cast<short>((16 << 8) | 1)), k1 = _mm256_set1_epi16(static_cast<short>((32 << 8) | 2));
+            const __m256i k2 = _mm256_set1_epi16(static_cast<short>((64 << 8) | 4)), k3 = _mm256_set1_epi16(static_cast<short>((128 << 8) | 8));
+            p0 = _mm256_or_si256(p0, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(dup, k0), k0), four));
+            p1 = _mm256_or_si256(p1, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(dup, k1), k1), four));
+            p2 = _mm256_or_si256(p2, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(dup, k2), k2), four));
+            p3 = _mm256_or_si256(p3, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(dup, k3), k3), four));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 32 * h), p0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 64 + 32 * h), p1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 128 + 32 * h), p2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 192 + 32 * h), p3);
+    }
+}
+inline void sk_unpack_planes_b(const uint8_t* pl, uint8_t* q) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    for (int c = 0; c < 4; ++c) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + c * 32));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + c * 32), _mm256_and_si256(v, m0f));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 128 + c * 32), _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f));
+    }
+}
+#endif
+
+struct SkXPack {
+    std::vector<uint8_t> raw;
+    const uint8_t* xq = nullptr;   // [blk][sub][kd 0..15][W tokens x 4 B]   (64 B aligned)
+    const float* xd = nullptr;     // [blk][sub][W tokens]
+    const float* xs = nullptr;     // [blk][sub][W tokens]
+    size_t nsub = 0;
+    size_t blk_q = 0, blk_f = 0;   // per-block strides: bytes of xq, floats of xd / xs
+    int nblk = 0;
+};
+
+template <int LAY>
+inline void sk_pack_tokens(const BlockQ8_1_G64* x, size_t x_stride, size_t m_tile, size_t ncols, int W, SkXPack& P) {
+    const size_t nsub = ncols / SUB_G;
+    const int nblk = static_cast<int>((m_tile + W - 1) / W);
+    const size_t blk_q = nsub * 16 * static_cast<size_t>(W) * 4, blk_f = nsub * static_cast<size_t>(W);
+    const size_t q_bytes = static_cast<size_t>(nblk) * blk_q, f_bytes = static_cast<size_t>(nblk) * blk_f * sizeof(float);
+    P.raw.assign(q_bytes + 2 * f_bytes + 128, 0);
+    uint8_t* base = P.raw.data() + ((64 - (reinterpret_cast<uintptr_t>(P.raw.data()) & 63)) & 63);
+    uint8_t* xq = base;
+    float* xd = reinterpret_cast<float*>(base + q_bytes);
+    float* xs = reinterpret_cast<float*>(base + q_bytes + f_bytes);
+    for (int b = 0; b < nblk; ++b) {
+        for (size_t sub = 0; sub < nsub; ++sub) {
+            for (int t = 0; t < W; ++t) {
+                const size_t tok = static_cast<size_t>(b) * W + t;
+                if (tok >= m_tile) break;   // padding lanes stay zero
+                const BlockQ8_1_G64& blk = x[tok * x_stride + sub];
+                uint8_t* dst = xq + b * blk_q + sub * 16 * W * 4 + t * 4;
+                for (int kd = 0; kd < 16; ++kd) {
+                    if constexpr (LAY == 0) {
+                        std::memcpy(dst + kd * W * 4, blk.qs + kd * 4, 4);
+                    } else {
+                        for (int bb = 0; bb < 4; ++bb) dst[kd * W * 4 + bb] = static_cast<uint8_t>(blk.qs[sk_x_byte_idx<LAY>(kd, bb)]);
+                    }
+                }
+                xd[b * blk_f + sub * W + t] = blk.d;
+                xs[b * blk_f + sub * W + t] = blk.s;
+            }
+        }
+    }
+    P.xq = xq; P.xd = xd; P.xs = xs; P.nsub = nsub; P.nblk = nblk; P.blk_q = blk_q; P.blk_f = blk_f;
+}
+
+// R weight rows (or row pairs) x all token blocks of P (NB of them at a time, P.nblk % NB == 0) over n_sb super-blocks; the R rows are unpacked once per
+// super-block and reused for every token block.  `spr` = sub-groups per output row (SIZE_MAX for a plain row: every group goes to accumulator 0; for a row
+// pair, groups >= spr belong to the second row and read the activation group G - spr).  The next block of R units is prefetched while this one computes.
+constexpr int SK_MAX_BLK = 4;   // token blocks per tile (W tokens each): 32 tokens with ymm, 16..32 with zmm
+
+template <class V, int LAY, int R, int NBT, int NB, int CH>
+inline void sk_outer_rows(const uint8_t* const* rows, size_t unit_bytes, SkCode code, size_t n_sb, size_t sb_b, size_t spr, const SkXPack& P,
+                          typename V::F (*acc)[2][SK_MAX_BLK]) noexcept {
+    constexpr int W = V::W;
+    float half_f = 0.0f;
+    switch (code) {
+        case SkCode::S2_K: half_f = 1.5f; break;
+        case SkCode::S3_K: half_f = 3.5f; break;
+        case SkCode::S4_K: half_f = 7.5f; break;
+        case SkCode::S5_K: half_f = 15.5f; break;
+        default: half_f = 31.5f; break;
+    }
+    const typename V::F halfv = V::set1f(half_f);
+    for (size_t s = 0; s < n_sb; ++s) {
+        for (int r = 0; r < R; ++r)   // (a prefetch past the end of the weights is harmless)
+            for (size_t off = 0; off < sb_b + 63; off += 64) _mm_prefetch(reinterpret_cast<const char*>(rows[r]) + R * unit_bytes + s * sb_b + off, _MM_HINT_T0);
+        alignas(64) uint8_t q[R][256];
+        alignas(16) float eff[R][4];
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* blk = rows[r] + s * sb_b;
+            uint16_t d_bits;
+            std::memcpy(&d_bits, blk, 2);
+            _mm_store_ps(eff[r], sk_eff4_avx2(fp16_to_fp32(d_bits), blk + 2));
+            const uint8_t* pl = blk + 6;
+            if constexpr (LAY == 1) {
+                if (code == SkCode::S3_K) sk_unpack_planes_a<true>(pl, q[r]); else sk_unpack_planes_a<false>(pl, q[r]);
+            } else if constexpr (LAY == 2) {
+                sk_unpack_planes_b(pl, q[r]);
+            } else {
+                if (code == SkCode::S5_K) unpack_s5k_sb(pl, q[r]); else unpack_s6k_sb(pl, q[r]);
+            }
+        }
+        for (int g = 0; g < NUM_SUB; ++g) {
+            const size_t G = s * NUM_SUB + g;
+            const int dest = G >= spr ? 1 : 0;
+            const size_t xg = dest ? G - spr : G;
+            for (int b0 = 0; b0 < NBT; b0 += NB) {
+                typename V::I I[R][NB];
+#pragma GCC unroll 16
+                for (int c = 0; c < 16 / CH; ++c) {
+                    typename V::I a[R][NB];
+#pragma GCC unroll 16
+                    for (int d = 0; d < CH; ++d) {
+                        const int kd = c * CH + d;
+                        typename V::I xv[NB];
+                        for (int b = 0; b < NB; ++b) xv[b] = V::load_i(P.xq + (b0 + b) * P.blk_q + (xg * 16 + kd) * (W * 4));
+                        for (int r = 0; r < R; ++r) {
+                            int32_t wd;
+                            std::memcpy(&wd, q[r] + sk_q_dword_off<LAY>(g, kd), 4);
+                            const typename V::I wb = V::set1_i32(wd);
+                            for (int b = 0; b < NB; ++b) {
+                                const typename V::I p = V::maddubs(wb, xv[b]);
+                                a[r][b] = d == 0 ? p : V::add16(a[r][b], p);
+                            }
+                        }
+                    }
+                    for (int r = 0; r < R; ++r)
+                        for (int b = 0; b < NB; ++b) {
+                            const typename V::I w32 = V::widen(a[r][b]);
+                            I[r][b] = c == 0 ? w32 : V::add32(I[r][b], w32);
+                        }
+                }
+                typename V::F dv[NB], sv[NB];
+                for (int b = 0; b < NB; ++b) {
+                    dv[b] = V::loadf(P.xd + (b0 + b) * P.blk_f + xg * W);
+                    sv[b] = V::loadf(P.xs + (b0 + b) * P.blk_f + xg * W);
+                }
+                for (int r = 0; r < R; ++r) {
+                    const typename V::F ev = V::set1f(eff[r][g]);
+                    for (int b = 0; b < NB; ++b) {
+                        const typename V::F term = V::mul(ev, V::sub(V::mul(dv[b], V::cvt(I[r][b])), V::mul(halfv, sv[b])));
+                        acc[r][dest][b0 + b] = V::add(acc[r][dest][b0 + b], term);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Units [u_begin, u_end) in blocks of R (rows, or row pairs when `paired`) for the token tile in P; results to out (the tile's first token):
+// gemm out[tok * nrows + unit], paired out[tok * nrows + 2 * unit + dest].
+template <class V, int LAY, int R, int NBT, int NB, int CH>
+inline void sk_outer_blocks(const uint8_t* weights, SkCode code, size_t unit_bytes, size_t n_sb, size_t sb_b, size_t spr, bool paired, const SkXPack& P,
+                            float* out, size_t nrows, size_t m_tile, size_t u_begin, size_t u_end) noexcept {
+    constexpr int W = V::W;
+    for (size_t u = u_begin; u + R <= u_end; u += R) {
+        const uint8_t* rows[R];
+        for (int r = 0; r < R; ++r) rows[r] = weights + (u + r) * unit_bytes;
+        typename V::F acc[R][2][SK_MAX_BLK];
+        for (int r = 0; r < R; ++r)
+            for (int d = 0; d < 2; ++d)
+                for (int b = 0; b < NBT; ++b) acc[r][d][b] = V::zerof();
+        sk_outer_rows<V, LAY, R, NBT, NB, CH>(rows, unit_bytes, code, n_sb, sb_b, spr, P, acc);
+        for (int r = 0; r < R; ++r)
+            for (int d = 0; d < (paired ? 2 : 1); ++d)
+                for (int b = 0; b < NBT; ++b) {
+                    alignas(64) float tmp[W];
+                    V::storef(tmp, acc[r][d][b]);
+                    for (int t = 0; t < W; ++t) {
+                        const size_t tok = static_cast<size_t>(b) * W + t;
+                        if (tok >= m_tile) break;
+                        out[tok * nrows + (paired ? 2 * (u + r) + d : (u + r))] = tmp[t];
+                    }
+                }
+    }
+}
+
+template <class V, int LAY, int NBT, int NB, int CH>
+inline void sk_outer_all(const uint8_t* weights, SkCode code, size_t units, size_t unit_bytes, size_t n_sb, size_t sb_b, size_t spr, bool paired,
+                         const SkXPack& P, float* out, size_t nrows, size_t m_tile) noexcept {
+    size_t u = 0;
+    for (; u + 4 <= units; u += 4) sk_outer_blocks<V, LAY, 4, NBT, NB, CH>(weights, code, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile, u, u + 4);
+    for (; u < units; ++u) sk_outer_blocks<V, LAY, 1, NBT, NB, CH>(weights, code, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile, u, u + 1);
+}
+
+// NBT token blocks in the tile (W tokens each; 1..2 with zmm, 1..4 with ymm), processed NB = 2 (even NBT) or 1 at a time.
+template <class V, int LAY, int CH>
+inline void sk_outer_by_nb(const uint8_t* weights, SkCode code, size_t units, size_t unit_bytes, size_t n_sb, size_t sb_b, size_t spr, bool paired,
+                           const SkXPack& P, float* out, size_t nrows, size_t m_tile) noexcept {
+    switch (P.nblk) {
+        case 1: sk_outer_all<V, LAY, 1, 1, CH>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+        case 2: sk_outer_all<V, LAY, 2, 2, CH>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+        default:
+            if constexpr (V::W == 8) {
+                if (P.nblk == 3) sk_outer_all<V, LAY, 3, 1, CH>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile);
+                else sk_outer_all<V, LAY, 4, 2, CH>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile);
+            }
+            break;
+    }
+}
+
+template <class V>
+inline void sk_outer_by_code(const uint8_t* weights, SkCode code, size_t units, size_t unit_bytes, size_t n_sb, size_t sb_b, size_t spr, bool paired,
+                             const SkXPack& P, float* out, size_t nrows, size_t m_tile) noexcept {
+    switch (code) {
+        case SkCode::S2_K:
+        case SkCode::S3_K: sk_outer_by_nb<V, 1, 16>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+        case SkCode::S4_K: sk_outer_by_nb<V, 2, 8>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+        case SkCode::S5_K: sk_outer_by_nb<V, 0, 4>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+        default: sk_outer_by_nb<V, 0, 2>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile); break;
+    }
+}
+
+inline bool sk_is_u8_code(SkCode c) noexcept { return c == SkCode::S2_K || c == SkCode::S3_K || c == SkCode::S4_K || c == SkCode::S5_K || c == SkCode::S6_K; }
+
+// Tokens per tile: 32 (4 ymm blocks, or 2 zmm blocks).  Measured on the Xeon Gold 6138: a 64-token zmm tile is slower per token than two 32-token tiles
+// (S3_K gate/up 4.14 ms vs 2 x 1.8 ms), the unpack that a second tile repeats costs less than that.
+constexpr size_t SK_TILE_MAX = 32;
+
+inline void sk_pack_for_code(const BlockQ8_1_G64* xs, size_t x_stride, size_t m_tile, size_t ncols, int W, SkCode code, SkXPack& P) {
+    if (code == SkCode::S2_K || code == SkCode::S3_K) sk_pack_tokens<1>(xs, x_stride, m_tile, ncols, W, P);
+    else if (code == SkCode::S4_K) sk_pack_tokens<2>(xs, x_stride, m_tile, ncols, W, P);
+    else sk_pack_tokens<0>(xs, x_stride, m_tile, ncols, W, P);
+}
+
+// One tile (m_tile in 2..SK_TILE_MAX tokens at xs) of a plain-row or row-pair GEMM through the token-lane kernel.
+inline void sk_outer_tile(const uint8_t* weights, SkCode code, const BlockQ8_1_G64* xs, size_t x_stride, size_t units, size_t unit_bytes, size_t n_sb,
+                          size_t spr, bool paired, float* out, size_t nrows, size_t m_tile, size_t ncols) {
+    SkXPack P;
+    const size_t sb_b = superblock_bytes(code);
+#if defined(STRATA_SK_AVX512BW)
+    if (m_tile > 8) {
+        sk_pack_for_code(xs, x_stride, m_tile, ncols, SkV512::W, code, P);
+        sk_outer_by_code<SkV512>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile);
+        return;
+    }
+#endif
+    sk_pack_for_code(xs, x_stride, m_tile, ncols, SkV256::W, code, P);
+    sk_outer_by_code<SkV256>(weights, code, units, unit_bytes, n_sb, sb_b, spr, paired, P, out, nrows, m_tile);
+}
+#endif
+
 float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept {
     const size_t n_sb = n / QK_S;
     const size_t sb_b = superblock_bytes(code);
@@ -624,11 +1037,15 @@ float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, s
                 case SkCode::S6_K: unpack_s6k_sb(pl, q); half = 31.5f; break;
                 default: return 0.0f;
             }
+#if defined(STRATA_SK_AVX2)
+            total = sk_sb_u8_avx2(q, xb, sk_eff4_avx2(D, u), half, total);
+#else
             for (int g = 0; g < NUM_SUB; ++g) {
                 const float eff = D * (static_cast<float>(u[g]) / 255.0f);
                 const int32_t isum = dot_u8_i8_64(q + g * SUB_G, xb[g].qs);
                 total += eff * (xb[g].d * static_cast<float>(isum) - half * xb[g].s);
             }
+#endif
         }
     }
     return total;
@@ -647,6 +1064,21 @@ void gemm_sk_q8_1(
     const size_t row_bytes = n_sb * sb_b;
     const size_t x_stride = ncols / SUB_G;
 
+#if defined(STRATA_SK_AVX2)
+    if (m >= 2 && sk_is_u8_code(code)) {
+        // token-lane kernel: tiles of up to SK_TILE_MAX tokens; a single left-over token takes the row-dot path
+        for (size_t t0 = 0; t0 < m;) {
+            const size_t m_tile = std::min<size_t>(SK_TILE_MAX, m - t0);
+            if (m_tile == 1) {
+                for (size_t r = 0; r < nrows; ++r) out[t0 * nrows + r] = (dot_sk_q8_1_row)(weights + r * row_bytes, code, xs + t0 * x_stride, ncols);
+            } else {
+                sk_outer_tile(weights, code, xs + t0 * x_stride, x_stride, nrows, row_bytes, n_sb, SIZE_MAX, false, out + t0 * nrows, nrows, m_tile, ncols);
+            }
+            t0 += m_tile;
+        }
+        return;
+    }
+#endif
     // Decode each weight row once and dot against all m tokens (2x-16x weight reuse; tiled for m > 16)
     for (size_t t0 = 0; t0 < m; t0 += 16) {
         const size_t m_tile = std::min<size_t>(16, m - t0);
@@ -697,6 +1129,11 @@ void gemm_sk_q8_1(
                         case SkCode::S6_K: unpack_s6k_sb(pl, q); half = 31.5f; break;
                         default: break;
                     }
+#if defined(STRATA_SK_AVX2)
+                    const __m128 effv = sk_eff4_avx2(D, u);
+                    for (size_t t = 0; t < m_tile; ++t)
+                        acc[t] = sk_sb_u8_avx2(q, xs + (t0 + t) * x_stride + s * NUM_SUB, effv, half, acc[t]);
+#else
                     for (int g = 0; g < NUM_SUB; ++g) {
                         const float eff = D * (static_cast<float>(u[g]) / 255.0f);
                         for (size_t t = 0; t < m_tile; ++t) {
@@ -705,6 +1142,7 @@ void gemm_sk_q8_1(
                             acc[t] += eff * (xb.d * static_cast<float>(isum) - half * xb.s);
                         }
                     }
+#endif
                 }
             }
             for (size_t t = 0; t < m_tile; ++t) out[(t0 + t) * nrows + r] = acc[t];
@@ -1085,6 +1523,21 @@ void gemv_paired2_sk_q8_1(
                     case SkCode::S6_K: unpack_s6k_sb(pl, q); half = 31.5f; break;
                     default: break;
                 }
+#if defined(STRATA_SK_AVX2)
+                {
+                    const BlockQ8_1_G64* xp[4];
+                    for (int g = 0; g < NUM_SUB; ++g) {
+                        const size_t sg_ = sub_global + g;
+                        xp[g] = x + (sg_ >= sub_per_row ? sg_ - sub_per_row : sg_);
+                    }
+                    float tt[4];
+                    sk_sb_terms_avx2(q, xp, sk_eff4_avx2(D, u), half, tt);
+                    for (int g = 0; g < NUM_SUB; ++g) {
+                        if (sub_global + g >= sub_per_row) acc1 += tt[g]; else acc0 += tt[g];
+                    }
+                    sub_global += NUM_SUB;
+                }
+#else
                 for (int g = 0; g < NUM_SUB; ++g, ++sub_global) {
                     const bool is_r1 = (sub_global >= sub_per_row);
                     const size_t xg = is_r1 ? (sub_global - sub_per_row) : sub_global;
@@ -1093,6 +1546,7 @@ void gemv_paired2_sk_q8_1(
                     const float term = eff * (x[xg].d * static_cast<float>(isum) - half * x[xg].s);
                     if (is_r1) acc1 += term; else acc0 += term;
                 }
+#endif
             }
         }
         out[2 * p]     = acc0;
@@ -1118,6 +1572,18 @@ void gemm_paired2_sk_q8_1(
     const size_t pair_bytes = sb_per_pair * sb_b;
     const size_t sub_per_row = ncols / SUB_G;
 
+#if defined(STRATA_SK_AVX2)
+    if (sk_is_u8_code(code)) {   // m >= 2 here (m == 1 went to the gemv above); tiles as in gemm_sk_q8_1
+        const size_t x_stride = ncols / SUB_G;
+        for (size_t t0 = 0; t0 < m;) {
+            const size_t m_tile = std::min<size_t>(SK_TILE_MAX, m - t0);
+            if (m_tile == 1) (gemv_paired2_sk_q8_1)(weights, code, xs + t0 * x_stride, out + t0 * nrows, nrows, ncols);
+            else sk_outer_tile(weights, code, xs + t0 * x_stride, x_stride, n_pairs, pair_bytes, sb_per_pair, sub_per_row, true, out + t0 * nrows, nrows, m_tile, ncols);
+            t0 += m_tile;
+        }
+        return;
+    }
+#endif
     for (size_t t0 = 0; t0 < m; t0 += 16) {
         const size_t m_tile = std::min<size_t>(16, m - t0);
         for (size_t p = 0; p < n_pairs; ++p) {
@@ -1171,6 +1637,26 @@ void gemm_paired2_sk_q8_1(
                         case SkCode::S6_K: unpack_s6k_sb(pl, q); half = 31.5f; break;
                         default: break;
                     }
+#if defined(STRATA_SK_AVX2)
+                    {
+                        const __m128 effv = sk_eff4_avx2(D, u);
+                        size_t xg4[4];
+                        for (int g = 0; g < NUM_SUB; ++g) {
+                            const size_t sg_ = sub_global + g;
+                            xg4[g] = sg_ >= sub_per_row ? sg_ - sub_per_row : sg_;
+                        }
+                        for (size_t t = 0; t < m_tile; ++t) {
+                            const BlockQ8_1_G64* xr = xs + (t0 + t) * sub_per_row;
+                            const BlockQ8_1_G64* xp[4] = {xr + xg4[0], xr + xg4[1], xr + xg4[2], xr + xg4[3]};
+                            float tt[4];
+                            sk_sb_terms_avx2(q, xp, effv, half, tt);
+                            for (int g = 0; g < NUM_SUB; ++g) {
+                                if (sub_global + g >= sub_per_row) acc1[t] += tt[g]; else acc0[t] += tt[g];
+                            }
+                        }
+                        sub_global += NUM_SUB;
+                    }
+#else
                     for (int g = 0; g < NUM_SUB; ++g, ++sub_global) {
                         const bool is_r1 = (sub_global >= sub_per_row);
                         const size_t xg = is_r1 ? (sub_global - sub_per_row) : sub_global;
@@ -1182,6 +1668,7 @@ void gemm_paired2_sk_q8_1(
                             if (is_r1) acc1[t] += term; else acc0[t] += term;
                         }
                     }
+#endif
                 }
             }
             for (size_t t = 0; t < m_tile; ++t) {

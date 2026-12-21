@@ -1,0 +1,501 @@
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 638973672..de4731124 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -100,6 +100,7 @@ set(_nc_core_srcs
+   nc_kernels.cu
+   nc_kquant_kernels.cu
+   nc_strata_kernels.cu
++  nc_sk_prefill.cu
+   nc_engine.cu
+ )
+ if(_nc_is_x86)
+@@ -152,7 +153,7 @@ target_include_directories(nemochonk_core PUBLIC
+ )
+ if(NEMOCHONK_HIP)
+   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
+-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_strata_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
++  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_strata_kernels.cu nc_sk_prefill.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
+   target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
+   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 71bd7be5f..d8e2a7fd2 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -4,6 +4,7 @@
+ #include "nc_engine.hpp"
+ #include "nc_elastic.hpp"
+ #include "nc_strata.hpp"
++#include "nc_sk_prefill.cuh"
+ #define NC_MMPROJ_STB_IMPL
+ #include "nc_mmproj.hpp"
+ #include "strata/spec/suffix_drafter.hpp"
+@@ -463,6 +464,11 @@ struct GpuCtx {
+     // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
+     static constexpr int COLD_STAGE_BUFS = 2;
+     int             cold_stage_slots = 0;
++    // GPU prefill of host-resident S3_K/S2_K experts (nc_sk_prefill.cu): activation + intermediate Q8_1_G64 scratch
++    NcSkQ8Block*    d_sk_lat_q8 = nullptr;
++    NcSkQ8Block*    d_sk_inter_q8 = nullptr;
++    int             sk_task_cap = 0;
++    bool            sk_cold_ok = false;
+     int             cold_stage_cur = 0;
+     int             cold_stage_min_t = 512;
+     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
+@@ -3601,6 +3607,7 @@ struct NcEngine::Impl {
+         bool strata_use_tc_p = false;
+         std::vector<CpuExpertGroup> cpu_groups;
+         std::vector<std::pair<int, std::vector<ExpertHit>>> cold_pcie;
++        std::vector<std::pair<int, std::vector<ExpertHit>>> cold_pcie_sk;   // S3_K / S2_K experts streamed to the GPU
+         std::vector<int> promote_candidates;
+         uint64_t pre_chunk_lru = 0;
+     };
+@@ -3750,6 +3757,7 @@ struct NcEngine::Impl {
+ 
+         plan.cpu_groups.clear();
+         plan.cold_pcie.clear();
++        plan.cold_pcie_sk.clear();
+         plan.promote_candidates.clear();
+         plan.pre_chunk_lru = m.lru_clock;
+         plan.n_gpu_tasks = 0;
+@@ -4273,8 +4281,10 @@ struct NcEngine::Impl {
+             const bool use_pcie_cold =
+                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
+                 (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(m.is_kquant)) &&
+-                (m.host_arena != nullptr) && !m.slices.empty() &&
+-                (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
++                (m.host_arena != nullptr) && !m.slices.empty();
++            const bool use_pcie_cold_sk =
++                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && g.sk_cold_ok &&
++                (m.host_arena != nullptr) && !m.slices.empty() && !m.is_kquant && !m.is_strata_mixed;
+             for (int e = 0; e < E; ++e) {
+                 const auto& gb = gpu_buckets[(size_t)e];
+                 if (!gb.empty()) {
+@@ -4322,7 +4332,9 @@ struct NcEngine::Impl {
+                 }
+                 auto& cb = cpu_buckets[(size_t)e];
+                 if (!cb.empty()) {
+-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
++                    if (use_pcie_cold_sk && (m.slices[(size_t)e].fmt == ExpertFmt::S3_K || m.slices[(size_t)e].fmt == ExpertFmt::S2_K)) {
++                        plan.cold_pcie_sk.push_back({e, std::move(cb)});
++                    } else if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                         plan.cold_pcie.push_back({e, std::move(cb)});
+                     } else {
+                         // K-quant AVX-512 rows decode each weight tile once for the whole token batch, so batch up to
+@@ -4386,6 +4398,38 @@ struct NcEngine::Impl {
+                 }
+                 plan.cold_pcie.resize(n_gpu);
+             }
++            if (use_pcie_cold_sk && frac_sel < 0.9999 && !plan.cold_pcie_sk.empty()) {
++                // same split for the S_K experts: the GPU takes the experts with the most tokens, the CPU pool the rest
++                size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie_sk.size() + 0.5);
++                if (frac_sel > 0.0 && n_gpu == 0) n_gpu = 1;
++                std::stable_sort(plan.cold_pcie_sk.begin(), plan.cold_pcie_sk.end(),
++                                 [](const std::pair<int, std::vector<ExpertHit>>& a,
++                                    const std::pair<int, std::vector<ExpertHit>>& b) {
++                                     return a.second.size() > b.second.size();
++                                 });
++                for (size_t i = n_gpu; i < plan.cold_pcie_sk.size(); ++i) {
++                    const int e = plan.cold_pcie_sk[i].first;
++                    const auto& cbl = plan.cold_pcie_sk[i].second;
++                    for (size_t j = 0; j < cbl.size(); j += 8u) {
++                        int c = (int)std::min<size_t>(8u, cbl.size() - j);
++                        CpuExpertGroup cg;
++                        cg.fmt       = m.slices[(size_t)e].fmt;
++                        cg.w1_qtype  = m.w1_qtype;
++                        cg.w2_qtype  = m.w2_qtype;
++                        cg.w1_packed = m.host_w1_p(e);
++                        cg.w1_scale  = m.host_w1_s(e);
++                        cg.w2_packed = m.host_w2_p(e);
++                        cg.w2_scale  = m.host_w2_s(e);
++                        cg.count     = c;
++                        for (int k2 = 0; k2 < c; ++k2) {
++                            cg.token_idx[k2] = cbl[j + k2].tok;
++                            cg.weight[k2]    = cbl[j + k2].wt;
++                        }
++                        plan.cpu_groups.push_back(cg);
++                    }
++                }
++                plan.cold_pcie_sk.resize(n_gpu);
++            }
+             plan.n_gpu_tasks = tok_off;
+             plan.n_gpu_groups = grp_cnt;
+             plan.n_peer_tasks = p_tok_off;
+@@ -4883,6 +4927,78 @@ struct NcEngine::Impl {
+             }
+         }
+ 
++        // Cold S3_K / S2_K experts: stream the raw super-blocks (w1 then w2, contiguous in the host arena) over PCIe into
++        // the ping-pong staging and run the grouped dp4a kernels (nc_sk_prefill.cu).  CPU groups run at the same time.
++        if (!plan.cold_pcie_sk.empty() && g.sk_cold_ok) {
++            static_assert(sizeof(NcSkGroup) <= sizeof(GpuExpertGroup), "NcSkGroup must fit in the cold group buffer");
++            const size_t stage_cap = (size_t)g.cold_stage_slots * max_eb_total;
++            const int n_total = (int)plan.cold_pcie_sk.size();
++            auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63); };
++            static const bool sk_trace = (std::getenv("STRATA_NC_SK_TRACE") != nullptr);
++            cudaEvent_t tr0 = nullptr, tr1 = nullptr;
++            size_t tr_bytes = 0; int tr_batches = 0;
++            if (sk_trace) { cudaEventCreate(&tr0); cudaEventCreate(&tr1); cudaEventRecord(tr0, g.stream); }
++            nc_sk_lat_quant_gpu(g.d_latent_in_f32, g.d_sk_lat_q8, T, L, g.stream);
++            int idx = 0;
++            while (idx < n_total) {
++                const int buf = g.cold_stage_cur;
++                g.cold_stage_cur ^= 1;
++                cudaEventSynchronize(g.ev_cold_compute[buf]);
++                int c_grps = 0, c_toks = 0;
++                size_t stage_used = 0;
++                uint8_t* h_stage_base = g.h_cold_stage[buf];
++                uint8_t* d_stage_base = g.d_cold_stage[buf];
++                auto* h_sg = reinterpret_cast<NcSkGroup*>(g.h_cold_groups[buf]);
++                auto* d_sg = reinterpret_cast<NcSkGroup*>(g.d_cold_groups[buf]);
++                while (idx < n_total) {
++                    const int e = plan.cold_pcie_sk[(size_t)idx].first;
++                    const auto& sl = m.slices[(size_t)e];
++                    const auto& toks = plan.cold_pcie_sk[(size_t)idx].second;
++                    const size_t nb = sl.nbytes, nb_a = align64(nb);
++                    if (stage_used > 0 && (stage_used + nb_a > stage_cap || c_toks + (int)toks.size() > g.sk_task_cap)) break;
++                    const uint8_t* h_src = m.host_arena.get() + sl.w1_off;
++                    if (m.host_arena_pinned) {
++                        cudaMemcpyAsync(d_stage_base + stage_used, h_src, nb, cudaMemcpyHostToDevice, g.copy_stream);
++                    } else {
++                        std::memcpy(h_stage_base + stage_used, h_src, nb);
++                    }
++                    const uint8_t* d_base = d_stage_base + stage_used;
++                    const size_t w1b = sl.w2_off - sl.w1_off;
++                    const int bits = (sl.fmt == ExpertFmt::S3_K) ? 3 : 2;
++                    for (size_t ti = 0; ti < toks.size(); ti += NC_SK_MAX_GROUP) {
++                        const int c = (int)std::min<size_t>(NC_SK_MAX_GROUP, toks.size() - ti);
++                        h_sg[c_grps++] = NcSkGroup{d_base, d_base + w1b, c_toks, c, bits, 0};
++                        for (int j = 0; j < c; ++j) {
++                            g.h_cold_tok[buf][c_toks + j] = toks[ti + j].tok;
++                            g.h_cold_wt[buf][c_toks + j]  = toks[ti + j].wt;
++                        }
++                        c_toks += c;
++                    }
++                    stage_used += nb_a;
++                    ++idx;
++                }
++                if (!m.host_arena_pinned) {
++                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], stage_used, cudaMemcpyHostToDevice, g.copy_stream);
++                }
++                cudaMemcpyAsync(d_sg, h_sg, (size_t)c_grps * sizeof(NcSkGroup), cudaMemcpyHostToDevice, g.copy_stream);
++                cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t), cudaMemcpyHostToDevice, g.copy_stream);
++                cudaMemcpyAsync(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float), cudaMemcpyHostToDevice, g.copy_stream);
++                cudaEventRecord(g.ev_cold_copy[buf], g.copy_stream);
++                cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
++                nc_sk_experts_grouped_gpu(d_sg, c_grps, c_toks, g.d_cold_tok[buf], g.d_cold_wt[buf],
++                                          g.d_sk_lat_q8, g.d_sk_inter_q8, g.d_latent_accum, L, I, cfg.clamp_scale, g.stream);
++                cudaEventRecord(g.ev_cold_compute[buf], g.stream);
++                tr_bytes += stage_used; ++tr_batches;
++            }
++            if (sk_trace) {
++                cudaEventRecord(tr1, g.stream); cudaEventSynchronize(tr1);
++                float ms = 0.f; cudaEventElapsedTime(&ms, tr0, tr1);
++                std::fprintf(stderr, "[sktrace] gpu %d T=%d experts=%d batches=%d %.1f MB in %.1f ms = %.2f GB/s\n", g.dev_id, T, n_total, tr_batches,
++                             (double)tr_bytes / 1e6, ms, (double)tr_bytes / 1e6 / ms);
++                cudaEventDestroy(tr0); cudaEventDestroy(tr1);
++            }
++        }
++
+         // PR #4 + Round-4: join Peer GPU output + latent RMSNorm + optional S8_K FWHT128/Q8_1 in ONE fused kernel!
+         const bool has_peer = (plan.n_peer_tasks > 0 && peer.active());
+         const bool can_fuse_post = plan.cpu_groups.empty() && (T <= 6) && ((L & 127) == 0) &&
+@@ -6238,6 +6354,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             if (ok_cold) {
+                 g.cold_stage_slots = cslots;
+                 g.cold_stage_min_t = cold_min_t;
++                const char* sk_env = std::getenv("STRATA_NC_SK_GPU");   // 0 = keep S_K experts on the CPU (A/B baseline)
++                const int Lc = cfg_.expert_latent_dim, Ic = cfg_.expert_hidden_dim;
++                if ((!sk_env || std::atoi(sk_env) != 0) && (Lc % 512) == 0 && (Ic % 512) == 0 && cfg_.num_experts > 0) {
++                    g.sk_task_cap = (int)std::max<size_t>(4096u, (size_t)Tmax);
++                    std::string serr;
++                    g.d_sk_lat_q8   = reinterpret_cast<NcSkQ8Block*>(g.dev_alloc<uint8_t>((size_t)Tmax * (size_t)(Lc / 64) * sizeof(NcSkQ8Block), serr));
++                    g.d_sk_inter_q8 = reinterpret_cast<NcSkQ8Block*>(g.dev_alloc<uint8_t>((size_t)g.sk_task_cap * (size_t)(Ic / 64) * sizeof(NcSkQ8Block), serr));
++                    g.sk_cold_ok = (g.d_sk_lat_q8 != nullptr && g.d_sk_inter_q8 != nullptr);
++                    std::fprintf(stderr, "[nc]   GPU %d S3_K/S2_K cold-expert GPU prefill %s (stage %zu MiB x2, task cap %d)\n", g.dev_id,
++                                 g.sk_cold_ok ? "READY" : "scratch alloc failed",
++                                 (size_t)cslots * impl_->max_eb_total >> 20, g.sk_task_cap);
++                }
+             } else {
+                 std::fprintf(stderr, "[nc]   GPU %d cold-expert staging disabled (alloc failed)\n", g.dev_id);
+             }
+diff --git a/engine/src/nemochonk/nc_sk_prefill.cu b/engine/src/nemochonk/nc_sk_prefill.cu
+new file mode 100644
+index 000000000..9b5f51ad1
+--- /dev/null
++++ b/engine/src/nemochonk/nc_sk_prefill.cu
+@@ -0,0 +1,225 @@
++// engine/src/nemochonk/nc_sk_prefill.cu - GPU grouped prefill for host-resident Strata S3_K / S2_K routed experts
++// (see nc_sk_prefill.cuh).  Written for wave64 (gfx906: v_dot4_i32_i8, no matrix cores); correct on any warp size because the
++// 64-lane transforms use explicit-width shuffles on 64-lane waves only (guarded by a static check below).
++//
++// Per super-block (256 weights, 4 sub-groups of 64): value = (q - half) * D * u[g] / 255, half = 1.5 (S2_K) / 3.5 (S3_K).
++// The reference dot is  eff * (xd * sum(q * xq) - half * xs)  per sub-group, accumulated in super-block / sub-group order;
++// the integer sum uses the q codes directly (0..7, fit a signed byte), so dp4a gives the exact CPU integer.
++#include "nc_sk_prefill.cuh"
++
++#include <cuda_fp16.h>
++
++// The CPU reference divides exactly (amax/127, u/255, 1/d); the engine builds with -freciprocal-math, which would turn those
++// into reciprocal multiplies and move d / eff by 1 ulp.  Keep IEEE division in this file.
++#pragma clang fp reciprocal(off)
++#pragma clang fp contract(on)
++
++namespace strata::nemochonk {
++namespace {
++
++#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
++#define NC_SK_WAVE 64
++#else
++#define NC_SK_WAVE 32
++#endif
++
++__device__ __forceinline__ int sk_dp4a(int a, int b, int c) {
++#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
++    return __builtin_amdgcn_sdot4(a, b, c, false);
++#else
++    int r = c;
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) r += (int)(int8_t)((a >> (8 * i)) & 0xFF) * (int)(int8_t)((b >> (8 * i)) & 0xFF);
++    return r;
++#endif
++}
++
++__device__ __forceinline__ float sk_bf16_round(float x) {
++    uint32_t u = __float_as_uint(x);
++    u += 0x7FFFu + ((u >> 16) & 1u);
++    return __uint_as_float(u & 0xFFFF0000u);
++}
++
++// CPU clamped_relu2_scalar: x<=0 -> 0; c = clamp*tanh(x/clamp) rounded to bf16; c>0 ? bf16(c*c) : 0
++__device__ __forceinline__ float sk_clamped_relu2(float x, float clamp) {
++    if (x <= 0.0f) return 0.0f;
++    float c = clamp * tanhf((x / clamp));
++    c = sk_bf16_round(c);
++    return (c > 0.0f) ? sk_bf16_round(c * c) : 0.0f;
++}
++
++// One value per lane of a 64-lane wave (lane = element of a 64-block): fwht64 (x 1/8) + Q8_1_G64, written to blk.
++__device__ __forceinline__ void sk_wave_fwht_q8(float v, int lane, NcSkQ8Block* blk) {
++    #pragma unroll
++    for (int len = 1; len < 64; len <<= 1) {
++        const float o = __shfl_xor(v, len, 64);
++        v = (lane & len) ? (o - v) : (v + o);
++    }
++    v *= 0.125f;
++    float a = fabsf(v);
++    #pragma unroll
++    for (int off = 32; off >= 1; off >>= 1) a = fmaxf(a, __shfl_xor(a, off, 64));
++    const float d   = (a / 127.0f);
++    const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
++    int q = (int)rintf(v * inv);
++    q = max(-127, min(127, q));
++    int sum = q;
++    #pragma unroll
++    for (int off = 32; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 64);
++    blk->qs[lane] = (int8_t)q;
++    if (lane == 0) {
++        blk->d = d;
++        blk->s = d * (float)sum;
++    }
++}
++
++__global__ void __launch_bounds__(256) k_sk_lat_q8(const float* __restrict__ x, NcSkQ8Block* __restrict__ out, int n_blocks) {
++    const int blk  = blockIdx.x * (blockDim.x >> 6) + (threadIdx.x >> 6);
++    const int lane = threadIdx.x & 63;
++    if (blk >= n_blocks) return;
++    sk_wave_fwht_q8(x[(int64_t)blk * 64 + lane], lane, out + blk);
++}
++
++// Unaligned 32-bit read from a word array in LDS.
++__device__ __forceinline__ uint32_t lds_u32(const uint32_t* rw, int boff) {
++    const int w = boff >> 2, sh = (boff & 3) * 8;
++    const uint32_t lo = rw[w];
++    if (sh == 0) return lo;
++    return (lo >> sh) | (rw[w + 1] << (32 - sh));
++}
++
++__device__ __forceinline__ uint32_t sk_spread2(uint32_t b) {   // 4 x 2-bit fields of a byte -> 4 bytes
++    return (b & 0x03u) | ((b & 0x0Cu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18);
++}
++
++constexpr int CH = 2;          // super-blocks per LDS chunk (nsb must be a multiple)
++constexpr int TM = 16;         // tokens per wave (2 waves per block -> 32 tokens per group)
++
++// MODE 1: w1 rows tile -> clamped ReLU2 -> fwht64/Q8 into out_q8 (task-indexed).  MODE 2: w2 rows tile -> atomic add.
++template <int BITS, int MODE>
++__global__ void __launch_bounds__(128)
++k_sk_grouped(const NcSkGroup* __restrict__ groups, const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_wts,
++             const NcSkQ8Block* __restrict__ xq, int nblk_x, NcSkQ8Block* __restrict__ out_q8, int nblk_out,
++             float* __restrict__ accum, int Ldim, int K, float clamp) {
++    constexpr int SB  = (BITS == 3) ? 102 : 70;
++    constexpr int WPR = CH * SB / 4;                 // 51 / 35 words per row chunk (odd: conflict-free row stride)
++    constexpr float HALF = (BITS == 3) ? 3.5f : 1.5f;
++    __shared__ uint32_t sW[64 * WPR];
++    __shared__ float    sT[(MODE == 1) ? 32 * 65 : 1];
++
++    const NcSkGroup grp = groups[blockIdx.y];
++    if (grp.bits != BITS) return;
++    const int cnt = grp.count, tok_off = grp.tok_offset;
++    const int tid = threadIdx.x, lane = tid & 63, half = tid >> 6;
++    const int row0 = blockIdx.x * 64;
++    const uint8_t* wbase = (MODE == 1) ? grp.w1 : grp.w2;
++    const int nsb = K >> 8;
++    const size_t row_bytes = (size_t)nsb * SB;
++    const int m0 = half * TM;
++    const int mcnt = min(TM, max(0, cnt - m0));
++
++    int xoff[TM];
++    #pragma unroll
++    for (int m = 0; m < TM; ++m) {
++        int t = 0;
++        if (m < mcnt) t = (MODE == 1) ? tok_ids[tok_off + m0 + m] : (tok_off + m0 + m);
++        xoff[m] = t * nblk_x;
++    }
++    float acc[TM];
++    #pragma unroll
++    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
++
++    for (int s0 = 0; s0 < nsb; s0 += CH) {
++        __syncthreads();
++        const uint8_t* src = wbase + (size_t)row0 * row_bytes + (size_t)s0 * SB;
++        for (int idx = tid; idx < 64 * WPR; idx += 128) {
++            const int r = idx / WPR, w = idx - r * WPR;
++            sW[idx] = *reinterpret_cast<const uint32_t*>(src + (size_t)r * row_bytes + w * 4);
++        }
++        __syncthreads();
++        const uint32_t* rw = sW + lane * WPR;
++        #pragma unroll
++        for (int sbi = 0; sbi < CH; ++sbi) {
++            const int so = sbi * SB;
++            const float D = __half2float(__ushort_as_half((unsigned short)(lds_u32(rw, so) & 0xFFFFu)));
++            const uint32_t uw = lds_u32(rw, so + 2);
++            #pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const float eff = D * ((float)((uw >> (8 * g)) & 0xFFu) / 255.0f);
++                uint32_t lw[4];
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) lw[j] = lds_u32(rw, so + 6 + 16 * g + 4 * j);
++                uint32_t hw[2] = {0u, 0u};
++                if (BITS == 3) {
++                    hw[0] = lds_u32(rw, so + 6 + 64 + 8 * g);
++                    hw[1] = lds_u32(rw, so + 6 + 64 + 8 * g + 4);
++                }
++                int wq[16];
++                #pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    uint32_t q4 = sk_spread2((lw[i >> 2] >> (8 * (i & 3))) & 0xFFu);
++                    if (BITS == 3) {
++                        const uint32_t nib = (hw[i >> 3] >> (8 * ((i >> 1) & 3) + 4 * (i & 1))) & 0xFu;
++                        q4 |= (nib * 0x00810204u) & 0x04040404u;
++                    }
++                    wq[i] = (int)q4;
++                }
++                const int bi = (s0 + sbi) * 4 + g;
++                #pragma unroll
++                for (int m = 0; m < TM; ++m) {
++                    if (m < mcnt) {
++                        const NcSkQ8Block* xb = xq + xoff[m] + bi;
++                        const int* xi = reinterpret_cast<const int*>(xb->qs);
++                        int isum = 0;
++                        #pragma unroll
++                        for (int i = 0; i < 16; ++i) isum = sk_dp4a(wq[i], xi[i], isum);
++                        acc[m] += eff * (xb->d * (float)isum - HALF * xb->s);
++                    }
++                }
++            }
++        }
++    }
++
++    if (MODE == 1) {
++        #pragma unroll
++        for (int m = 0; m < TM; ++m)
++            if (m < mcnt) sT[(m0 + m) * 65 + lane] = sk_clamped_relu2(acc[m], clamp);
++        __syncthreads();
++        for (int j = 0; j < TM; ++j) {
++            const int m = m0 + j;
++            if (m < cnt) sk_wave_fwht_q8(sT[m * 65 + lane], lane, out_q8 + (size_t)(tok_off + m) * nblk_out + blockIdx.x);
++        }
++    } else {
++        const int row = row0 + lane;
++        #pragma unroll
++        for (int m = 0; m < TM; ++m) {
++            if (m < mcnt) {
++                const int t = tok_ids[tok_off + m0 + m];
++                atomicAdd(accum + (size_t)t * Ldim + row, acc[m] * tok_wts[tok_off + m0 + m]);
++            }
++        }
++    }
++}
++
++}  // namespace
++
++void nc_sk_lat_quant_gpu(const float* x, NcSkQ8Block* out, int T, int L, cudaStream_t stream) {
++    const int n_blocks = T * (L >> 6);
++    if (n_blocks <= 0) return;
++    k_sk_lat_q8<<<(n_blocks + 3) / 4, 256, 0, stream>>>(x, out, n_blocks);
++}
++
++void nc_sk_experts_grouped_gpu(const NcSkGroup* d_groups, int n_groups, int total_tasks,
++                               const int32_t* d_tok_ids, const float* d_tok_wts,
++                               const NcSkQ8Block* lat_q8, NcSkQ8Block* inter_q8,
++                               float* latent_accum, int L, int I, float clamp_scale, cudaStream_t stream) {
++    (void)total_tasks;
++    if (n_groups <= 0) return;
++    const dim3 g1(I / 64, n_groups), g2(L / 64, n_groups);
++    k_sk_grouped<2, 1><<<g1, 128, 0, stream>>>(d_groups, d_tok_ids, d_tok_wts, lat_q8, L / 64, inter_q8, I / 64, latent_accum, L, L, clamp_scale);
++    k_sk_grouped<3, 1><<<g1, 128, 0, stream>>>(d_groups, d_tok_ids, d_tok_wts, lat_q8, L / 64, inter_q8, I / 64, latent_accum, L, L, clamp_scale);
++    k_sk_grouped<2, 2><<<g2, 128, 0, stream>>>(d_groups, d_tok_ids, d_tok_wts, inter_q8, I / 64, inter_q8, I / 64, latent_accum, L, I, clamp_scale);
++    k_sk_grouped<3, 2><<<g2, 128, 0, stream>>>(d_groups, d_tok_ids, d_tok_wts, inter_q8, I / 64, inter_q8, I / 64, latent_accum, L, I, clamp_scale);
++}
++
++}  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_sk_prefill.cuh b/engine/src/nemochonk/nc_sk_prefill.cuh
+new file mode 100644
+index 000000000..86e4f223f
+--- /dev/null
++++ b/engine/src/nemochonk/nc_sk_prefill.cuh
+@@ -0,0 +1,42 @@
++// engine/src/nemochonk/nc_sk_prefill.cuh - GPU grouped prefill for host-resident Strata S3_K / S2_K routed experts
++// (safetensors Strata-Q148 layout: per expert w1 [I x L] then w2 [L x I], 256-weight super-blocks, fwht64 + Q8_1_G64).
++// Streams cold experts over PCIe into VRAM staging and runs w1 -> clamped ReLU2 -> fwht64/Q8_1 -> w2 there.
++// Math is the CPU reference of strata::quant::sk::dot_sk_q8_1_row: same integer sums, same float formula.
++#pragma once
++
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace strata::nemochonk {
++
++struct NcSkQ8Block {          // layout of strata::quant::sk::BlockQ8_1_G64 / NcBlockQ8_1_G64
++    int8_t qs[64];
++    float  d;
++    float  s;                 // d * sum(qs)
++};
++static_assert(sizeof(NcSkQ8Block) == 72, "NcSkQ8Block must be 72 B");
++
++constexpr int NC_SK_MAX_GROUP = 32;   // tokens per group (kernel accumulators are sized for it)
++
++struct NcSkGroup {
++    const uint8_t* w1;        // [I rows][L/256 super-blocks]
++    const uint8_t* w2;        // [L rows][I/256 super-blocks]
++    int32_t tok_offset;       // first task of this group in the batch task arrays
++    int32_t count;            // 1..NC_SK_MAX_GROUP
++    int32_t bits;             // 2 (S2_K) or 3 (S3_K)
++    int32_t pad;
++};
++static_assert(sizeof(NcSkGroup) == 32, "NcSkGroup must be 32 B");
++
++// x [T][L] float -> out [T][L/64] : fwht64 + Q8_1_G64 (bit-exact twin of the CPU sk::fwht64_f32 + quantize_q8_1_g64)
++void nc_sk_lat_quant_gpu(const float* x, NcSkQ8Block* out, int T, int L, cudaStream_t stream);
++
++// One staged batch: w1 -> clamped ReLU2 -> fwht64/Q8_1 -> w2, atomically added (times weight) into latent_accum [T][L].
++//   lat_q8   [T][L/64]       from nc_sk_lat_quant_gpu
++//   inter_q8 [tasks][I/64]   scratch
++void nc_sk_experts_grouped_gpu(const NcSkGroup* d_groups, int n_groups, int total_tasks,
++                               const int32_t* d_tok_ids, const float* d_tok_wts,
++                               const NcSkQ8Block* lat_q8, NcSkQ8Block* inter_q8,
++                               float* latent_accum, int L, int I, float clamp_scale, cudaStream_t stream);
++
++}  // namespace strata::nemochonk

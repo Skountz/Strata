@@ -42,8 +42,9 @@ endif()
 if(_nc_is_x86)
   list(APPEND _nc_cpp ${_nc_dir}/nc_cpu_mxfp4_avx2.cpp ${_nc_dir}/nc_cpu_mxfp4_avx512.cpp ${_nc_dir}/nc_sk_dispatch.cpp
        ${_engine_root}/src/quant/sk_codecs_base.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
-       ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp)
+       ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx512nov.cpp)
   set_source_files_properties(${_nc_dir}/nc_cpu_mxfp4_avx512.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mprefer-vector-width=256;-ffp-contract=off")
   set_source_files_properties(${_nc_dir}/nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
   set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
   set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")

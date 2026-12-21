@@ -65,7 +65,8 @@ if(NOT TARGET strata_quant)
     # The S_K / SF4 / MX8 codecs (sk_codecs.cpp) as three tiers chosen at run time by sk_dispatch.cpp from caps() (see src/quant/sk_tiers.hpp):
     # a CPU without AVX2 never executes an AVX2 instruction of them.  The tier files are -ffp-contract=off: S_K results are bit-identical per tier.
     target_sources(strata_quant PRIVATE ${_sq}/src/quant/sk_dispatch.cpp ${_sq}/src/quant/sk_codecs_base.cpp
-                                        ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp)
+                                        ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp
+                                        ${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -74,11 +75,18 @@ if(NOT TARGET strata_quant)
       else()
         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-ffp-contract=off")
+      else()
+        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      endif()
     else()
       set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
                                   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512nov.cpp PROPERTIES
+                                  COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mprefer-vector-width=256;-ffp-contract=off")
     endif()
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")

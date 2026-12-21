@@ -64,6 +64,7 @@ bool same(const void* a, const void* b, size_t n) { return std::memcmp(a, b, n) 
 TIER_API(base);
 TIER_API(avx2);
 TIER_API(avx512);
+TIER_API(avx512nov);
 
 template <class T>
 void compare_tier(const char* name) {
@@ -116,6 +117,75 @@ void compare_tier(const char* name) {
             base_t::deq2(w.data(), code, a0.data(), b0.data(), nc);
             T::deq2(w.data(), code, a1.data(), b1.data(), nc);
             CHECK(same(a0.data(), a1.data(), nc * 4) && same(b0.data(), b1.data(), nc * 4), "%s dequant_paired2_sk_rows code %d", name, ci);
+        }
+    }
+    // worst-case value ranges for the int16 accumulation of the token-lane kernel: every weight code at its maximum (payload bytes 0xFF), every
+    // activation byte at +127 / -127 / -128 (also mixed per sub-group), all tile shapes (m = 2..17) and both the plain and the row-pair GEMM
+    for (SkCode code : {SkCode::S2_K, SkCode::S3_K, SkCode::S4_K, SkCode::S5_K, SkCode::S6_K}) {
+        const int ci = (int)code;
+        for (int fill = 0; fill < 5; ++fill) {
+            for (int shape = 0; shape < 2; ++shape) {
+                const size_t nc = shape == 0 ? 1024 : 512, nr = 6;       // down shaped: 512 cols -> 2 * 512 / 256 = 4 super-blocks per pair, 2 sub-groups straddle none; 
+                const size_t nsb = shape == 0 ? nr * nc / QK_S : (nr / 2) * (2 * nc / QK_S);
+                auto w = make_rows(code, nsb);
+                const size_t sbb = superblock_bytes(code);
+                for (size_t s = 0; s < nsb; ++s) {
+                    uint8_t* b = w.data() + s * sbb;
+                    if (fill != 4) for (size_t i = 6; i < sbb; ++i) b[i] = 0xFF;
+                    for (int g = 0; g < 4; ++g) b[2 + g] = (uint8_t)(g == 0 ? 255 : 1 + rng() % 255);
+                }
+                for (size_t m : {2, 3, 8, 9, 16, 17}) {
+                    std::vector<BlockQ8_1_G64> q(nc / SUB_G * m);
+                    for (size_t i = 0; i < q.size(); ++i) {
+                        const int8_t v = fill == 0 ? 127 : fill == 1 ? -127 : fill == 2 ? -128 : fill == 3 ? (int8_t)((i % 3 == 0) ? 127 : -128) : (int8_t)((int)(rng() % 255) - 127);
+                        int32_t sum = 0;
+                        for (int k = 0; k < 64; ++k) { q[i].qs[k] = (fill == 3 && (k & 1)) ? (int8_t)(-v) : v; sum += q[i].qs[k]; }
+                        q[i].d = 0.0123f * (float)(1 + i % 7);
+                        q[i].s = q[i].d * (float)sum;
+                    }
+                    std::vector<float> o0(nr * m), o1(nr * m);
+                    if (shape == 0) { base_t::gemm(w.data(), code, q.data(), o0.data(), nr, nc, m); T::gemm(w.data(), code, q.data(), o1.data(), nr, nc, m); }
+                    else { base_t::gemm2(w.data(), code, q.data(), o0.data(), nr, nc, m); T::gemm2(w.data(), code, q.data(), o1.data(), nr, nc, m); }
+                    CHECK(same(o0.data(), o1.data(), o0.size() * 4), "%s extreme-range %s code %d fill %d m %zu", name, shape == 0 ? "gemm" : "gemm_paired2", ci, fill, m);
+                }
+            }
+        }
+    }
+    // straddling super-blocks of the row-pair GEMM: ncols = 320 (5 sub-groups per row: the second row starts inside super-block 1), odd pair counts
+    for (SkCode code : {SkCode::S2_K, SkCode::S3_K, SkCode::S4_K, SkCode::S5_K, SkCode::S6_K}) {
+        const int ci = (int)code;
+        for (size_t nc : {128u, 320u, 448u, 1152u}) {
+            const size_t nr = 10, pair_sb = 2 * nc / QK_S;
+            if ((2 * nc) % QK_S) continue;
+            auto w = make_rows(code, (nr / 2) * pair_sb);
+            for (size_t m : {2, 7, 8, 9, 16, 18, 32, 33, 64, 65, 70}) {
+                std::vector<float> xs(nc * m);
+                for (auto& v : xs) v = (float)((int)(rng() % 2001) - 1000) * 0.003f;
+                std::vector<BlockQ8_1_G64> q(nc / SUB_G * m);
+                base_t::quantize(xs.data(), q.data(), nc * m);
+                std::vector<float> o0(nr * m), o1(nr * m);
+                base_t::gemm2(w.data(), code, q.data(), o0.data(), nr, nc, m);
+                T::gemm2(w.data(), code, q.data(), o1.data(), nr, nc, m);
+                CHECK(same(o0.data(), o1.data(), o0.size() * 4), "%s gemm_paired2 straddle nc %zu code %d m %zu", name, nc, ci, m);
+            }
+        }
+    }
+    // row counts that are not a multiple of the 4-row block of the token-lane kernel
+    for (SkCode code : {SkCode::S2_K, SkCode::S3_K, SkCode::S4_K, SkCode::S5_K, SkCode::S6_K}) {
+        const int ci = (int)code;
+        for (size_t nr : {1u, 2u, 3u, 5u, 7u, 13u}) {
+            const size_t nc = 768, nsb = nc / QK_S;
+            auto w = make_rows(code, nr * nsb);
+            for (size_t m : {2, 5, 8, 11, 16, 17, 31, 32, 33, 40, 63, 64, 65, 97}) {
+                std::vector<float> xs(nc * m);
+                for (auto& v : xs) v = (float)((int)(rng() % 2001) - 1000) * 0.003f;
+                std::vector<BlockQ8_1_G64> q(nc / SUB_G * m);
+                base_t::quantize(xs.data(), q.data(), nc * m);
+                std::vector<float> o0(nr * m), o1(nr * m);
+                base_t::gemm(w.data(), code, q.data(), o0.data(), nr, nc, m);
+                T::gemm(w.data(), code, q.data(), o1.data(), nr, nc, m);
+                CHECK(same(o0.data(), o1.data(), o0.size() * 4), "%s gemm rows %zu code %d m %zu", name, nr, ci, m);
+            }
         }
     }
     // Hadamard
@@ -182,9 +252,10 @@ void compare_tier(const char* name) {
 int main() {
     const auto& c = strata::quant::caps();
     const bool has2 = c.avx2, has5 = c.avx512 && c.avx512_vnni;
-    std::printf("sk_tier_test: avx2 %s, avx512+vnni %s; dispatcher says '%s'\n", has2 ? "yes" : "no", has5 ? "yes" : "no", active_sk_isa());
+    std::printf("sk_tier_test: avx2 %s, avx512+vnni %s, avx512 (no vnni needed) %s; dispatcher says '%s'\n", has2 ? "yes" : "no", has5 ? "yes" : "no", c.avx512 ? "yes" : "no", active_sk_isa());
     if (has2) compare_tier<avx2_t>("avx2");
     if (has5) compare_tier<avx512_t>("avx512");
+    if (c.avx512) compare_tier<avx512nov_t>("avx512nov");   // F/BW/VL/DQ only (runs on VNNI CPUs too)
 
     // the public dispatcher is the tier it reports
     {
@@ -198,10 +269,11 @@ int main() {
         std::vector<float> o(nr), r(nr);
         gemm_sk_q8_1(w.data(), SkCode::S4_K, q.data(), o.data(), nr, nc, 1);
         if (!std::strcmp(isa, "avx512-vnni")) avx512::gemm_sk_q8_1(w.data(), SkCode::S4_K, q.data(), r.data(), nr, nc, 1);
+        else if (!std::strcmp(isa, "avx512-bw")) avx512nov::gemm_sk_q8_1(w.data(), SkCode::S4_K, q.data(), r.data(), nr, nc, 1);
         else if (!std::strcmp(isa, "avx2")) avx2::gemm_sk_q8_1(w.data(), SkCode::S4_K, q.data(), r.data(), nr, nc, 1);
         else base::gemm_sk_q8_1(w.data(), SkCode::S4_K, q.data(), r.data(), nr, nc, 1);
         CHECK(same(o.data(), r.data(), nr * 4), "the dispatcher does not give the '%s' tier's result", isa);
-        CHECK(!std::strcmp(isa, has5 ? "avx512-vnni" : (has2 ? "avx2" : "scalar")), "active_sk_isa '%s' does not match the CPU", isa);
+        CHECK(!std::strcmp(isa, has5 ? "avx512-vnni" : (c.avx512 && has2 ? "avx512-bw" : (has2 ? "avx2" : "scalar"))), "active_sk_isa '%s' does not match the CPU", isa);
     }
     if (g_fail) { std::printf("sk_tier_test: %d FAILED\n", g_fail); return 1; }
     std::printf("sk_tier_test: PASS\n");
